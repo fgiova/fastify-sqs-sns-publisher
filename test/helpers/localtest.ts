@@ -1,14 +1,15 @@
-import fs from "node:fs";
+import { readFileSync } from "node:fs";
 import { Socket } from "node:net";
 import path from "node:path";
+import dotenv from "dotenv";
 import tap from "tap";
 
 const defaultExport = () => {
-	require("dotenv").config({
+	dotenv.config({
 		path: ".env.dev",
 	});
 	if (!process.env.TEST_LOCAL) {
-		const jsonString = fs.readFileSync(
+		const jsonString = readFileSync(
 			path.resolve(process.cwd(), "test-env.json"),
 			{
 				encoding: "utf8",
@@ -29,7 +30,7 @@ const defaultExport = () => {
 		const socket = new Socket();
 		socket.connect(Number(port), host, () => {
 			socket.write(
-				`label=org.testcontainers.session-id=${process.env.REAPER_SESSION}\r\n`,
+				`label=org.testcontainers.session-id=${process.env.REAPER_SESSION_ID}\r\n`,
 			);
 		});
 		socket.on("error", (error) => {

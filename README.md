@@ -97,16 +97,53 @@ The PublisherMessage support the following attributes:
 
 ### Options
 
-| Option        | Type   | Description                                                                                |
-|---------------|--------|--------------------------------------------------------------------------------------------|
-| sqs           | object | SQS configuration                                                                          |
-| sqs.region    | string | AWS Region (mandatory)                                                                     |
-| sqs.endpoint  | string | The SQS endpoint to use.                                                                   |
-| sns           | object | SNS configuration                                                                          |
-| sns.region    | string | AWS Region (mandatory)                                                                     |
-| sns.endpoint  | string | The SNS endpoint to use.                                                                   |
-| undiciOptions | object | Undici Pool configuration options                                                          |
-| signer        | object | [Signer](https://github.com/fgiova/aws-signature) instance configuration or Signer options |
+| Option        | Type                   | Description                                                                                                                                                                                                                                       |
+|---------------|------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| sqs           | SQSClientLike \| object | Either an SQS client implementing `SQSClientLike` from [@fgiova/mini-sqs-client](https://www.npmjs.com/package/@fgiova/mini-sqs-client) (a `MiniSQSClient`, or a `FakeSQSClient` in tests: see [Testing](#testing)) or the SQS configuration below |
+| sqs.region    | string                 | AWS Region (mandatory)                                                                                                                                                                                                                            |
+| sqs.endpoint  | string                 | The SQS endpoint to use.                                                                                                                                                                                                                          |
+| sns           | SNSClientLike \| object | Either an SNS client implementing `SNSClientLike` from [@fgiova/mini-sns-client](https://www.npmjs.com/package/@fgiova/mini-sns-client) (a `MiniSNSClient`, or a `FakeSNSClient` in tests) or the SNS configuration below                        |
+| sns.region    | string                 | AWS Region (mandatory)                                                                                                                                                                                                                            |
+| sns.endpoint  | string                 | The SNS endpoint to use.                                                                                                                                                                                                                          |
+| undiciOptions | object                 | Undici Pool configuration options, for the clients the plugin builds                                                                                                                                                                             |
+| signer        | object                 | [Signer](https://github.com/fgiova/aws-signature) instance configuration or Signer options, for the clients the plugin builds                                                                                                                    |
+
+The plugin never destroys a client you pass in.
+
+## Testing
+
+Pass a `FakeSQSClient` from `@fgiova/mini-sqs-client/testing` and a `FakeSNSClient` from `@fgiova/mini-sns-client/testing` to test your code in memory, without AWS or LocalStack:
+
+```typescript
+import Fastify from "fastify";
+import { FakeSNSClient } from "@fgiova/mini-sns-client/testing";
+import { FakeSQSClient } from "@fgiova/mini-sqs-client/testing";
+import fastifySqsSnsPublisher from "@fgiova/fastify-sqs-sns-publisher";
+
+const queueArn = "arn:aws:sqs:eu-central-1:000000000000:MyQueue";
+const topicArn = "arn:aws:sns:eu-central-1:000000000000:MyTopic";
+const sqs = new FakeSQSClient();
+const sns = new FakeSNSClient();
+// optional: deliver what is published on the topic to a fake queue
+sns.subscribe(topicArn, sqs, queueArn, { rawMessageDelivery: true });
+
+const app = Fastify();
+app.register(fastifySqsSnsPublisher, { sqs, sns });
+await app.ready();
+
+await app.messageToSQS({ hello: "world" }, queueArn);
+sqs.assertSent(queueArn, (message) => message.MessageBody === '{"hello":"world"}');
+
+await app.messageToSNS({ hello: "topic" }, topicArn);
+sns.assertPublishedTimes(topicArn, 1);
+
+await app.close();
+await sqs.destroy(); // the plugin does not destroy clients you pass in
+```
+
+The fakes also expose `sent(arn)`, `messages(arn)`, `published(arn)`, `assertNothingSent`, `assertNothingPublished` and `failNext(method, error)` to simulate an AWS error on the next call. `FakeSNSClient` does not apply subscription filter policies. See the [mini-sqs-client](https://www.npmjs.com/package/@fgiova/mini-sqs-client) and [mini-sns-client](https://www.npmjs.com/package/@fgiova/mini-sns-client) docs for the full API.
+
+The plugin's own test suite runs every publishing test against both the fakes and LocalStack (see `test/helpers/backends.ts`).
 
 ## License
 Licensed under [MIT](./LICENSE).

@@ -4,8 +4,13 @@ import {
 	MiniSNSClient,
 	type PublishBatchMessage,
 	type PublishMessage,
+	type SNSClientLike,
 } from "@fgiova/mini-sns-client";
-import { MiniSQSClient, type SendMessage } from "@fgiova/mini-sqs-client";
+import {
+	MiniSQSClient,
+	type SendMessage,
+	type SQSClientLike,
+} from "@fgiova/mini-sqs-client";
 import type { FastifyInstance } from "fastify";
 import fp from "fastify-plugin";
 import type { Pool } from "undici";
@@ -132,8 +137,8 @@ type PublisherMessageType = string | Record<string, unknown> | PublisherMessage;
 
 declare module "fastify" {
 	export interface FastifyInstance {
-		sqs: MiniSQSClient;
-		sns: MiniSNSClient;
+		sqs: SQSClientLike;
+		sns: SNSClientLike;
 		messageToSQS(
 			message: PublisherMessageType,
 			queueArn: string,
@@ -195,7 +200,7 @@ const SNSMessageData = (
 const publishSQSMessage = (
 	message: PublisherMessage,
 	queueArn: string,
-	sqs: MiniSQSClient,
+	sqs: SQSClientLike,
 ) => {
 	const MessageData = SQSMessageData(message);
 	return sqs.sendMessage(queueArn, MessageData);
@@ -204,7 +209,7 @@ const publishSQSMessage = (
 const publishSNSMessage = (
 	message: PublisherMessage,
 	topic: string,
-	sns: MiniSNSClient,
+	sns: SNSClientLike,
 ) => {
 	const MessageData = SNSMessageData(message);
 	return sns.publishMessage({
@@ -216,7 +221,7 @@ const publishSNSMessage = (
 const publishSQSBatch = async (
 	messages: PublisherMessage[],
 	queueArn: string,
-	sqs: MiniSQSClient,
+	sqs: SQSClientLike,
 ) => {
 	const entries = messages.map((message) => {
 		const MessageData = SQSMessageData(message);
@@ -233,7 +238,7 @@ const publishSQSBatch = async (
 const publishSNSBatch = async (
 	messages: PublisherMessage[],
 	topicArn: string,
-	sns: MiniSNSClient,
+	sns: SNSClientLike,
 ) => {
 	const entries = messages.map((message) => {
 		const MessageData = SNSMessageData(message);
@@ -250,40 +255,57 @@ const publishSNSBatch = async (
 };
 /* c8 ignore stop */
 
+type ClientOptions = {
+	region: string;
+	endpoint?: string;
+};
+
+export type PublisherOptions = {
+	sns: SNSClientLike | ClientOptions;
+	sqs: SQSClientLike | ClientOptions;
+	undiciOptions?: Pool.Options;
+	signer?: Signer | SignerOptions;
+	destroySigner?: boolean;
+};
+
+const isSQSClient = (sqs: PublisherOptions["sqs"]): sqs is SQSClientLike =>
+	typeof (sqs as SQSClientLike).sendMessage === "function";
+
+const isSNSClient = (sns: PublisherOptions["sns"]): sns is SNSClientLike =>
+	typeof (sns as SNSClientLike).publishMessage === "function";
+
 const publisherSqsSns = (
 	fastify: FastifyInstance,
-	options: {
-		sns: {
-			region: string;
-			endpoint?: string;
-		};
-		sqs: {
-			region: string;
-			endpoint?: string;
-		};
-		undiciOptions?: Pool.Options;
-		signer?: Signer | SignerOptions;
-		destroySigner?: boolean;
-	},
+	options: PublisherOptions,
 	done: (e?: Error) => void,
 ) => {
-	/* c8 ignore next 4 */
+	const sqsOptions = isSQSClient(options.sqs) ? undefined : options.sqs;
+	const snsOptions = isSNSClient(options.sns) ? undefined : options.sns;
+	/* c8 ignore next 6 */
 	const signer =
-		options.signer instanceof Signer
-			? options.signer
-			: new Signer({ ...(options.signer || {}) });
-	const sqs = new MiniSQSClient(
-		options.sqs.region,
-		options.sqs.endpoint,
-		options.undiciOptions,
-		signer,
-	);
-	const sns = new MiniSNSClient(
-		options.sns.region,
-		options.sns.endpoint,
-		options.undiciOptions,
-		signer,
-	);
+		sqsOptions || snsOptions
+			? options.signer instanceof Signer
+				? options.signer
+				: new Signer({ ...(options.signer || {}) })
+			: undefined;
+	const ownedSqs =
+		sqsOptions &&
+		new MiniSQSClient(
+			sqsOptions.region,
+			sqsOptions.endpoint,
+			options.undiciOptions,
+			signer,
+		);
+	const ownedSns =
+		snsOptions &&
+		new MiniSNSClient(
+			snsOptions.region,
+			snsOptions.endpoint,
+			options.undiciOptions,
+			signer,
+		);
+	const sqs = ownedSqs ?? (options.sqs as SQSClientLike);
+	const sns = ownedSns ?? (options.sns as SNSClientLike);
 	fastify.decorate("sqs", sqs);
 	fastify.decorate("sns", sns);
 	fastify.decorate(
@@ -361,10 +383,14 @@ const publisherSqsSns = (
 	);
 	/* c8 ignore stop */
 	fastify.addHook("onClose", async () => {
-		await Promise.allSettled([sqs.destroy(false), sns.destroy(false)]);
-		/* c8 ignore next 7 */
+		await Promise.allSettled([
+			ownedSqs?.destroy(false),
+			ownedSns?.destroy(false),
+		]);
+		/* c8 ignore next 8 */
 		try {
-			return options.destroySigner || options.destroySigner === undefined
+			return signer &&
+				(options.destroySigner || options.destroySigner === undefined)
 				? await signer.destroy()
 				: null;
 		} catch (_error) {

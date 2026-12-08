@@ -1,225 +1,139 @@
-import { test } from "tap";
-// biome-ignore lint/suspicious/noTsIgnore: is a test file
-// @ts-ignore
-import "../helpers/localtest";
 import { setTimeout } from "node:timers/promises";
-import { SQS } from "@aws-sdk/client-sqs";
+import { test } from "tap";
+import "../helpers/localtest.ts";
 import { MiniSQSClient } from "@fgiova/mini-sqs-client";
 import Fastify from "fastify";
-import publisherPlugin, { PublisherMessage } from "../../src";
+import publisherPlugin, { PublisherMessage } from "../../src/index.ts";
+import { type Ctx, withApp } from "../helpers/app.ts";
+import {
+	backends,
+	region,
+	topicArn,
+	topicQueueArn,
+} from "../helpers/backends.ts";
+import { getSqsAttributes, sqsPurge } from "../helpers/sqsMessage.ts";
 
-const queueARN = "arn:aws:sqs:eu-central-1:000000000000:test-queue-topic";
-const topicARN = "arn:aws:sns:eu-central-1:000000000000:test-topic";
+const attributes = {
+	"test-attribute-number": 1,
+	"test-attribute-string": "test",
+	"test-attribute-array": ["test", "test2"],
+};
 
-test("sns publisher", async (t) => {
-	const awsSQS = new SQS({
-		endpoint: `${process.env.LOCALSTACK_ENDPOINT}`,
+const expectedAttributes = {
+	"test-attribute-number": { DataType: "Number", StringValue: "1" },
+	"test-attribute-string": { DataType: "String", StringValue: "test" },
+	"test-attribute-array": {
+		DataType: "String.Array",
+		StringValue: JSON.stringify(["test", "test2"]),
+	},
+};
+
+const receiveOne = async ({ reader, settle }: Ctx) => {
+	await settle();
+	const { Messages } = await reader.receiveMessage(topicQueueArn, {
+		MessageAttributeNames: ["All"],
 	});
-	const sqs = new MiniSQSClient(
-		"eu-central-1",
-		process.env.LOCALSTACK_ENDPOINT,
-	);
+	const message = Messages?.[0];
+	if (message?.ReceiptHandle) {
+		await reader.deleteMessage(topicQueueArn, message.ReceiptHandle);
+	}
+	return message;
+};
+
+for (const backend of backends) {
+	test(`sns publisher (${backend.name})`, async (t) => {
+		withApp(t, backend, topicQueueArn);
+
+		await t.test("SNS publish message", async (t) => {
+			const ctx = t.context as Ctx;
+			await ctx.app.messageToSNS({ message: "test-sns" }, topicArn);
+			const message = await receiveOne(ctx);
+			t.equal(message?.Body, '{"message":"test-sns"}');
+		});
+
+		await t.test("SNS publish message as text", async (t) => {
+			const ctx = t.context as Ctx;
+			await ctx.app.messageToSNS(
+				JSON.stringify({ message: "test-sns" }),
+				topicArn,
+			);
+			const message = await receiveOne(ctx);
+			t.equal(message?.Body, '{"message":"test-sns"}');
+		});
+
+		await t.test("SNS publish message w attributes", async (t) => {
+			const ctx = t.context as Ctx;
+			await ctx.app.messageToSNS(
+				new PublisherMessage({ message: "test-sns" }, attributes),
+				topicArn,
+			);
+			const message = await receiveOne(ctx);
+			t.equal(message?.Body, '{"message":"test-sns"}');
+			t.has(message?.MessageAttributes, expectedAttributes);
+		});
+
+		await t.test("SNS publish message w attributes wrong data", async (t) => {
+			const { app } = t.context as Ctx;
+			const publisherMessage = new PublisherMessage({ message: "test-sns" }, {
+				...attributes,
+				"test-attribute-wrong": { test: "test" },
+				// biome-ignore lint/suspicious/noExplicitAny: it's a test
+			} as any);
+			await t.rejects(
+				async () => app.messageToSNS(publisherMessage, topicArn),
+				{
+					message: "Invalid data type",
+				},
+			);
+		});
+	});
+}
+
+// ponytail: FakeSNSClient has no filter policies, so this one stays on LocalStack
+test("SNS publish message w attributes and filters (localstack)", async (t) => {
+	const endpoint = process.env.LOCALSTACK_ENDPOINT;
+	const filteredQueueArn = `${topicQueueArn}-filtered`;
+	const queueUrl = (arn: string) =>
+		`${endpoint}/000000000000/${arn.split(":").pop()}`;
+	const sqs = new MiniSQSClient(region, endpoint);
+	const app = Fastify();
 	t.teardown(async () => {
+		await app.close();
+		await sqsPurge(queueUrl(topicQueueArn));
+		await sqsPurge(queueUrl(filteredQueueArn));
 		await sqs.destroy();
 	});
-	await t.test("SNS publish message", async (t) => {
-		const app = Fastify();
-		t.teardown(async () => {
-			await app.close();
-		});
-		await app.register(publisherPlugin, {
-			sqs: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-			sns: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-		});
-		await app.ready();
-		await app.messageToSNS({ message: "test-sns" }, topicARN);
-		await setTimeout(1000);
-		const messages = await sqs.receiveMessage(queueARN, {});
-		const message = messages.Messages?.[0];
-		t.same(message?.Body, '{"message":"test-sns"}');
-		// biome-ignore lint/style/noNonNullAssertion: ok if fails
-		await sqs.deleteMessage(queueARN, message?.ReceiptHandle!);
+	await app.register(publisherPlugin, {
+		sqs: { region, endpoint },
+		sns: { region, endpoint },
 	});
-	await t.test("SNS publish message as text", async (t) => {
-		const app = Fastify();
-		t.teardown(async () => {
-			await app.close();
-		});
-		await app.register(publisherPlugin, {
-			sqs: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-			sns: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-		});
-		await app.ready();
-		await app.messageToSNS(JSON.stringify({ message: "test-sns" }), topicARN);
-		await setTimeout(1000);
-		const messages = await sqs.receiveMessage(queueARN, {});
-		const message = messages.Messages?.[0];
-		t.same(message?.Body, '{"message":"test-sns"}');
-		// biome-ignore lint/style/noNonNullAssertion: ok if fails
-		await sqs.deleteMessage(queueARN, message?.ReceiptHandle!);
-	});
-	await t.test("SNS publish message w attributes", async (t) => {
-		const app = Fastify();
-		t.teardown(async () => {
-			await app.close();
-		});
-		app.register(publisherPlugin, {
-			sqs: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-			sns: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-		});
-		await app.ready();
-		const publisherMessage = new PublisherMessage(
-			{ message: "test-sns" },
-			{
-				"test-attribute-number": 1,
-				"test-attribute-string": "test",
-				"test-attribute-array": ["test", "test2"],
-			},
-		);
-		await app.messageToSNS(publisherMessage, topicARN);
-		await setTimeout(1000);
-		const messages = await sqs.receiveMessage(queueARN, {
-			MessageAttributeNames: ["All"],
-		});
-		const message = messages.Messages?.[0];
-		t.same(message?.Body, '{"message":"test-sns"}');
-		t.has(message?.MessageAttributes?.["test-attribute-number"], {
-			DataType: "Number",
-			StringValue: "1",
-		});
-		t.has(message?.MessageAttributes?.["test-attribute-string"], {
-			DataType: "String",
-			StringValue: "test",
-		});
-		t.has(message?.MessageAttributes?.["test-attribute-array"], {
-			DataType: "String.Array",
-			StringValue: JSON.stringify(["test", "test2"]),
-		});
-		// biome-ignore lint/style/noNonNullAssertion: ok if fails
-		await sqs.deleteMessage(queueARN, message?.ReceiptHandle!);
-	});
-	await t.test("SNS publish message w attributes wrong data", async (t) => {
-		const app = Fastify();
-		t.teardown(async () => {
-			await app.close();
-		});
-		app.register(publisherPlugin, {
-			sqs: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-			sns: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-		});
-		await app.ready();
-		const publisherMessage = new PublisherMessage({ message: "test-sns" }, {
-			"test-attribute-number": 1,
-			"test-attribute-string": "test",
-			"test-attribute-array": ["test", "test2"],
-			"test-attribute-wrong": { test: "test" },
-			// biome-ignore lint/suspicious/noExplicitAny: it's a test
-		} as any);
-		try {
-			await app.messageToSNS(publisherMessage, topicARN);
-		} catch (e) {
-			t.same((e as Error).message, "Invalid data type");
-		}
-	});
+	await app.ready();
 
-	await t.test("SNS publish message w attributes and filters", async (t) => {
-		const app = Fastify();
-		t.teardown(async () => {
-			await app.close();
-		});
-		await app.register(publisherPlugin, {
-			sqs: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-			sns: {
-				region: "eu-central-1",
-				endpoint: process.env.LOCALSTACK_ENDPOINT,
-			},
-		});
-		await app.ready();
-		const publisherMessage = new PublisherMessage(
-			{ message: "test-sns" },
-			{
-				"test-attribute-number": 1,
-				"test-attribute-string": "test",
-				"test-attribute-array": ["test", "test2"],
-			},
-		);
-		await app.messageToSNS(publisherMessage, topicARN);
-		await setTimeout(1000);
-		const publisherMessage2 = new PublisherMessage(
-			{ message: "test-sns-2" },
-			{
-				test: "test",
-			},
-		);
-		await app.messageToSNS(publisherMessage2, topicARN);
-		await setTimeout(1000);
-		const queueAttributes = await awsSQS.getQueueAttributes({
-			QueueUrl: `${process.env.LOCALSTACK_ENDPOINT}/000000000000/test-queue-topic`,
-			AttributeNames: ["All"],
-		});
-		t.equal(queueAttributes.Attributes?.ApproximateNumberOfMessages, "2");
-		const messages = await sqs.receiveMessage(queueARN, {
-			MessageAttributeNames: ["All"],
-		});
-		const message = messages.Messages?.[0];
-		t.same(message?.Body, '{"message":"test-sns"}');
-		t.has(message?.MessageAttributes?.["test-attribute-number"], {
-			DataType: "Number",
-			StringValue: "1",
-		});
-		t.has(message?.MessageAttributes?.["test-attribute-string"], {
-			DataType: "String",
-			StringValue: "test",
-		});
-		t.has(message?.MessageAttributes?.["test-attribute-array"], {
-			DataType: "String.Array",
-			StringValue: JSON.stringify(["test", "test2"]),
-		});
+	await app.messageToSNS(
+		new PublisherMessage({ message: "test-sns" }, attributes),
+		topicArn,
+	);
+	await app.messageToSNS(
+		new PublisherMessage({ message: "test-sns-2" }, { test: "test" }),
+		topicArn,
+	);
+	await setTimeout(2000);
 
-		const queueAttributes2 = await awsSQS.getQueueAttributes({
-			QueueUrl: `${process.env.LOCALSTACK_ENDPOINT}/000000000000/test-queue-topic-filtered`,
-			AttributeNames: ["All"],
-		});
-		t.equal(queueAttributes2.Attributes?.ApproximateNumberOfMessages, "1");
+	const all = await getSqsAttributes(queueUrl(topicQueueArn), [
+		"ApproximateNumberOfMessages",
+	]);
+	t.equal(all.Attributes?.ApproximateNumberOfMessages, "2");
+	const filtered = await getSqsAttributes(queueUrl(filteredQueueArn), [
+		"ApproximateNumberOfMessages",
+	]);
+	t.equal(filtered.Attributes?.ApproximateNumberOfMessages, "1");
 
-		const messages2 = await sqs.receiveMessage(
-			"arn:aws:sqs:eu-central-1:000000000000:test-queue-topic-filtered",
-			{
-				MessageAttributeNames: ["All"],
-			},
-		);
-		const message2 = messages2.Messages?.[0];
-		t.same(message2?.Body, '{"message":"test-sns-2"}');
-		t.has(message2?.MessageAttributes?.test, {
-			DataType: "String",
-			StringValue: "test",
-		});
+	const { Messages } = await sqs.receiveMessage(filteredQueueArn, {
+		MessageAttributeNames: ["All"],
+	});
+	t.equal(Messages?.[0]?.Body, '{"message":"test-sns-2"}');
+	t.has(Messages?.[0]?.MessageAttributes?.test, {
+		DataType: "String",
+		StringValue: "test",
 	});
 });
