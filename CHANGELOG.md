@@ -1,3 +1,10 @@
+# [4.1.0](https://github.com/fgiova/fastify-sqs-sns-publisher/compare/4.0.1...4.1.0) (2026-12-08)
+
+
+### Features
+
+* accept any SQSClientLike/SNSClientLike and migrate to TypeScript 7 ([5e11a16](https://github.com/fgiova/fastify-sqs-sns-publisher/commit/5e11a16f311e5bf01926c846ffaa4b340dea12aa))
+
 ## [4.0.1](https://github.com/fgiova/fastify-sqs-sns-publisher/compare/4.0.0...4.0.1) (2026-05-08)
 
 
