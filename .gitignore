@@ -98,3 +98,4 @@ dist/
 .nyc_output/
 !/.env.dev
 /.tap/
+/test-env.json
